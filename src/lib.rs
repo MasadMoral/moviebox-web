@@ -463,7 +463,7 @@ fn web_play_release(
     se: usize,
     ep: usize,
     language: Option<&str>,
-    domain: &str,
+    referer: &str,
     dash: bool,
     cfg: &MovieBoxConfig,
 ) {
@@ -496,6 +496,24 @@ fn web_play_release(
             .map(str::to_string)
             .unwrap_or_else(|| v.to_string())
     });
+    let mut headers = vec![
+        ("User-Agent".to_string(), WEB_PLAY_UA.to_string()),
+        ("Referer".to_string(), referer.to_string()),
+    ];
+    // DASH/HLS streams are gated by a signed request header returned alongside
+    // the manifest URL (usually X-MB-Token with an Edge-Cache-Cookie value).
+    if let (Some(key), Some(value)) = (
+        item.get("signHeaderKey")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        item.get("signCookie")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        headers.push((key.to_string(), value.to_string()));
+    }
     let filename = match &quality {
         Some(q) => format!("{title} {q}"),
         None => title.to_string(),
@@ -517,10 +535,7 @@ fn web_play_release(
             }
             .to_string(),
             resolver_url: url.to_string(),
-            headers: vec![
-                ("User-Agent".to_string(), WEB_PLAY_UA.to_string()),
-                ("Referer".to_string(), format!("{domain}/")),
-            ],
+            headers,
             direct_file: true,
         }],
         resource_id,
@@ -533,7 +548,7 @@ fn web_play_payload_releases(
     se: usize,
     ep: usize,
     language: Option<&str>,
-    domain: &str,
+    referer: &str,
     cfg: &MovieBoxConfig,
 ) -> Vec<Release> {
     let data = payload.get("data").unwrap_or(payload);
@@ -552,7 +567,7 @@ fn web_play_payload_releases(
         .flatten()
     {
         let before = out.len();
-        web_play_release(&mut out, item, title, se, ep, language, domain, false, cfg);
+        web_play_release(&mut out, item, title, se, ep, language, referer, false, cfg);
         if out.len() > before {
             mp4 += 1;
         }
@@ -565,7 +580,7 @@ fn web_play_payload_releases(
             .into_iter()
             .flatten()
         {
-            web_play_release(&mut out, item, title, se, ep, language, domain, true, cfg);
+            web_play_release(&mut out, item, title, se, ep, language, referer, true, cfg);
         }
     }
     out.sort_by(|x, y| {
@@ -594,9 +609,13 @@ async fn web_play_for(
     let Some(detail_path) = moviebox_detail_path(details) else {
         return Vec::new();
     };
-    let Ok(token) = a.svc.client.ensure_session().await else {
-        return Vec::new();
-    };
+    let token = a.svc.client.ensure_session().await.ok();
+    // The play API expects the full detail-page Referer (it rejects a bare
+    // origin with an empty stream list). The CDN only serves the media when
+    // the Referer comes from the current site origin, not an API host.
+    let site = cfg.web_play_referer.trim_end_matches('/');
+    let page_referer = format!("{site}/movies/{detail_path}");
+    let media_referer = format!("{site}/");
 
     for domain in &cfg.web_play_domains {
         let Ok(mut url) = reqwest::Url::parse(&format!("{domain}{}", cfg.web_play_path)) else {
@@ -614,20 +633,21 @@ async fn web_play_for(
         if ep != 0 {
             url.query_pairs_mut().append_pair("ep", &ep.to_string());
         }
-        let referer =
-            format!("{domain}/movies/{detail_path}?id={subject_id}&type=/movie/detail&lang=en");
-        let response = a
+        let mut request = a
             .svc
             .client
             .http_client()
             .get(url)
             .header("User-Agent", WEB_PLAY_UA)
-            .header("Authorization", format!("Bearer {token}"))
-            .header("Referer", referer)
+            .header("Referer", &page_referer)
             .header("Accept", "application/json")
-            .timeout(std::time::Duration::from_secs(8))
-            .send()
-            .await;
+            .header("X-Client-Info", "{\"timezone\":\"UTC\"}")
+            .header("X-Request-Lang", "en")
+            .timeout(std::time::Duration::from_secs(8));
+        if let Some(token) = token.as_deref() {
+            request = request.header("Authorization", format!("Bearer {token}"));
+        }
+        let response = request.send().await;
         let Ok(response) = response else {
             continue;
         };
@@ -637,7 +657,8 @@ async fn web_play_for(
         let Ok(payload) = response.json::<Value>().await else {
             continue;
         };
-        let releases = web_play_payload_releases(&payload, details, se, ep, language, domain, cfg);
+        let releases =
+            web_play_payload_releases(&payload, details, se, ep, language, &media_referer, cfg);
         if !releases.is_empty() {
             return releases;
         }
@@ -1777,7 +1798,7 @@ mod tests {
             1,
             2,
             None,
-            "https://movie-box.co",
+            "https://movieboxwatch.com/",
             &MovieBoxConfig::default(),
         );
         assert_eq!(releases.len(), 2);
@@ -1788,6 +1809,10 @@ mod tests {
         assert_eq!(releases[0].mirrors[0].label, "MovieBox Web");
         assert!(releases[0].mirrors[0].direct_file);
         assert_eq!(releases[0].mirrors[0].headers[1].0, "Referer");
+        assert_eq!(
+            releases[0].mirrors[0].headers[1].1,
+            "https://movieboxwatch.com/"
+        );
         assert!(
             releases
                 .iter()
@@ -1796,6 +1821,46 @@ mod tests {
         assert_eq!(
             moviebox_detail_path(&details).as_deref(),
             Some("example-show-abc")
+        );
+    }
+
+    #[test]
+    fn web_play_parser_includes_signed_dash_header() {
+        let details = json!({
+            "title": "Example Show",
+            "subjectId": "123",
+            "detailPath": "example-show-abc"
+        });
+        let payload = json!({
+            "code": 0,
+            "data": {
+                "streams": [],
+                "dash": [{
+                    "url": "https://sbcdnw.hakunaymatata.com/dash/123/index.mpd",
+                    "resolutions": "480",
+                    "size": "158863197",
+                    "codecName": "hevc",
+                    "signHeaderKey": "X-MB-Token",
+                    "signCookie": "Edge-Cache-Cookie=urlprefix=x:sign=y:"
+                }]
+            }
+        });
+
+        let releases = web_play_payload_releases(
+            &payload,
+            &details,
+            1,
+            1,
+            None,
+            "https://movieboxwatch.com/",
+            &MovieBoxConfig::default(),
+        );
+        assert_eq!(releases.len(), 1);
+        let headers = &releases[0].mirrors[0].headers;
+        assert!(
+            headers
+                .iter()
+                .any(|(k, v)| k == "X-MB-Token" && v == "Edge-Cache-Cookie=urlprefix=x:sign=y:")
         );
     }
 }

@@ -1,8 +1,8 @@
 {
-  "version": 3,
-  "latest_version": "1.0.10",
+  "version": 4,
+  "latest_version": "1.0.11",
   "latest_url": "https://github.com/MasadMoral/moviebox-web/releases/latest",
-  "update_message": "This update fixes MovieBox's 23-second upgrade clip and adds an update check.",
+  "update_message": "This update fixes MovieBox playback by matching the current web player's Referer and signed stream headers.",
   "_doc": "Remote playback rules for MovieBox. Edit and push to main; the app fetches this file at startup, every 5 minutes, and after a playback failure. The same document is bundled into the binary as a fallback.",
   "moviebox": {
     "detectors_paths": ["resourceDetectors", "data.resourceDetectors"],
@@ -32,11 +32,13 @@
     "media_extensions": [".mp4", ".m3u8", ".mpd", ".mkv", ".webm", ".m4v", ".ts"],
     "web_play": true,
     "web_play_domains": [
+      "https://movieboxwatch.com",
       "https://movie-box.co",
       "https://h5-api.aoneroom.com",
       "https://moviebox.ph",
       "https://movieboxonline.net"
     ],
+    "web_play_referer": "https://movieboxwatch.com",
     "web_play_path": "/wefeed-h5api-bff/subject/play",
     "notice_max_bytes": 1500000,
     "notice_max_duration_secs": 60

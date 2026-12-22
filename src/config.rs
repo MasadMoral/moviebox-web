@@ -96,6 +96,11 @@ impl ProviderConfig {
             {
                 return Err("moviebox.web_play_domains must contain http(s) hosts".into());
             }
+            if !m.web_play_referer.starts_with("http://")
+                && !m.web_play_referer.starts_with("https://")
+            {
+                return Err("moviebox.web_play_referer must be an http(s) origin".into());
+            }
             if !m.web_play_path.starts_with('/') {
                 return Err("moviebox.web_play_path must start with /".into());
             }
@@ -159,6 +164,8 @@ pub struct MovieBoxConfig {
     pub web_play: bool,
     /// Hosts that expose the web playback endpoint, tried in order.
     pub web_play_domains: Vec<String>,
+    /// Origin used as the Referer for web-play and CDN requests.
+    pub web_play_referer: String,
     /// Path of the web playback endpoint.
     pub web_play_path: String,
     /// Files at or below this size are treated as the 23-second upgrade clip
@@ -269,11 +276,13 @@ impl Default for MovieBoxConfig {
             ],
             web_play: true,
             web_play_domains: vec![
+                "https://movieboxwatch.com".into(),
                 "https://movie-box.co".into(),
                 "https://h5-api.aoneroom.com".into(),
                 "https://moviebox.ph".into(),
                 "https://movieboxonline.net".into(),
             ],
+            web_play_referer: "https://movieboxwatch.com".into(),
             web_play_path: "/wefeed-h5api-bff/subject/play".into(),
             notice_max_bytes: 1_500_000,
             notice_max_duration_secs: 60,
@@ -440,6 +449,7 @@ fn normalize(cfg: &mut ProviderConfig) {
     cfg.latest_url = cfg.latest_url.trim().to_string();
     cfg.update_message = cfg.update_message.trim().to_string();
     let m = &mut cfg.moviebox;
+    m.web_play_referer = m.web_play_referer.trim().trim_end_matches('/').to_string();
     for value in &mut m.notice_patterns {
         *value = value.trim().to_ascii_lowercase();
     }
