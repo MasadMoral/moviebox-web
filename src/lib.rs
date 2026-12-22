@@ -996,6 +996,17 @@ async fn streams(State(a): State<App>, Query(q): Query<StreamQ>) -> Res {
     Ok(Json(Value::Array(out)))
 }
 
+/// Match a freshly fetched MovieBox release to the specific variant selected
+/// by the user. Resource IDs can be shared across resolutions, so they are
+/// only a useful fallback when the selected release has no variant metadata.
+fn same_moviebox_release(candidate: &Release, selected: &Release) -> bool {
+    if selected.quality.is_some() || selected.size_bytes.is_some() {
+        return (selected.quality.is_none() || candidate.quality == selected.quality)
+            && (selected.size_bytes.is_none() || candidate.size_bytes == selected.size_bytes);
+    }
+    selected.resource_id.is_some() && candidate.resource_id == selected.resource_id
+}
+
 #[derive(Deserialize)]
 struct ResolveIn {
     rel: String,
@@ -1011,10 +1022,7 @@ async fn resolve(State(a): State<App>, Json(b): Json<ResolveIn>) -> Res {
         if let Some(sid) = b.sid.as_deref().filter(|s| !s.is_empty()) {
             let se = b.season.unwrap_or(0);
             let ep = b.episode.unwrap_or(0);
-            let same_release = |r: &Release| {
-                (rel.resource_id.is_some() && r.resource_id == rel.resource_id)
-                    || (r.quality == rel.quality && r.size_bytes == rel.size_bytes)
-            };
+            let same_release = |r: &Release| same_moviebox_release(r, &rel);
             let fresh = moviebox_detector_releases(&a, sid, se, ep).await;
             let web = if fresh.iter().any(|r| same_release(r)) {
                 Vec::new()
@@ -1620,6 +1628,50 @@ mod tests {
         assert_eq!(releases[0].filename, "Remote title");
         assert_eq!(releases[0].mirrors[0].label, "Encoder");
         assert!(releases[0].mirrors[0].direct_file);
+    }
+
+    #[test]
+    fn moviebox_resolve_matches_selected_quality_when_resource_ids_are_shared() {
+        let payload = json!({
+            "data": {
+                "resourceDetectors": [{
+                    "resolutionList": [
+                        {
+                            "resolution": 1080,
+                            "size": "900000000",
+                            "resourceId": "shared-id",
+                            "resourceLink": "https://cdn.example/video-1080.mp4?sign=a&t=1"
+                        },
+                        {
+                            "resolution": 720,
+                            "size": "500000000",
+                            "resourceId": "shared-id",
+                            "resourceLink": "https://cdn.example/video-720.mp4?sign=b&t=1"
+                        }
+                    ]
+                }]
+            }
+        });
+        let releases = detector_releases_from(
+            &payload,
+            0,
+            0,
+            "TestAgent/1.0",
+            None,
+            &MovieBoxConfig::default(),
+        );
+        let selected = releases
+            .iter()
+            .find(|r| r.quality.as_deref() == Some("720p"))
+            .expect("720p variant");
+        let resolved = releases
+            .iter()
+            .find(|r| same_moviebox_release(r, selected))
+            .expect("matching selected variant");
+
+        assert_eq!(resolved.quality.as_deref(), Some("720p"));
+        assert_eq!(resolved.size_bytes, Some(500_000_000));
+        assert!(resolved.mirrors[0].resolver_url.contains("video-720.mp4"));
     }
 
     #[test]
