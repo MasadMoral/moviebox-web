@@ -479,7 +479,12 @@ async function playIdx(i,t){
     if(isDash(r.url)){msg('DASH stream: use External player');return}
     V.src='/proxy?'+pq(r);
     V.onloadedmetadata=()=>{if(t>5&&V.duration&&t<V.duration-10)V.currentTime=t;msg('')};
-    V.play().catch(()=>{});
+    V.play().catch(e=>{
+      if(my!==tok)return;
+      msg(e&&e.name==='NotAllowedError'
+        ?'Playback was blocked by Android. Tap Play on the video to start it.'
+        :friendly(e));
+    });
   }catch(e){if(my===tok)msg(friendly(e))}
 }
 V.addEventListener('timeupdate',()=>{saveProgress(false);pushMedia(false)});

@@ -66,7 +66,13 @@ class MainActivity : FlutterActivity() {
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
         when (change) {
             AudioManager.AUDIOFOCUS_LOSS,
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> command("pause")
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                // Focus is no longer ours. Clear the flag before pausing so a
+                // later user-initiated resume requests focus again instead of
+                // assuming the old grant is still valid.
+                focusHeld = false
+                command("pause")
+            }
         }
     }
 
