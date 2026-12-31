@@ -104,6 +104,9 @@ impl ProviderConfig {
             if !m.web_play_path.starts_with('/') {
                 return Err("moviebox.web_play_path must start with /".into());
             }
+            if !m.web_detail_path.starts_with('/') {
+                return Err("moviebox.web_detail_path must start with /".into());
+            }
         }
         Ok(())
     }
@@ -168,6 +171,9 @@ pub struct MovieBoxConfig {
     pub web_play_referer: String,
     /// Path of the web playback endpoint.
     pub web_play_path: String,
+    /// Path of the web detail endpoint used to resolve a subject's
+    /// `detailPath` (and visitor token) when the mobile payload omits it.
+    pub web_detail_path: String,
     /// Files at or below this size are treated as the 23-second upgrade clip
     /// when their duration also looks like a trailer/notice.
     pub notice_max_bytes: u64,
@@ -284,6 +290,7 @@ impl Default for MovieBoxConfig {
             ],
             web_play_referer: "https://movieboxwatch.com".into(),
             web_play_path: "/wefeed-h5api-bff/subject/play".into(),
+            web_detail_path: "/wefeed-h5api-bff/detail".into(),
             notice_max_bytes: 1_500_000,
             notice_max_duration_secs: 60,
         }
@@ -491,6 +498,7 @@ fn normalize(cfg: &mut ProviderConfig) {
         &mut m.dub_subject_field,
         &mut m.dub_language_field,
         &mut m.web_play_path,
+        &mut m.web_detail_path,
     ] {
         *value = value.trim().to_string();
     }
@@ -770,6 +778,14 @@ mod tests {
     fn rejects_empty_link_fields() {
         let text = r#"{"version":1,"moviebox":{"link_fields":[]}}"#;
         assert!(parse_config(text).is_err());
+    }
+
+    #[test]
+    fn web_detail_path_defaults_and_validates() {
+        let cfg = parse_config(r#"{"version":5}"#).expect("default web detail path");
+        assert_eq!(cfg.moviebox.web_detail_path, "/wefeed-h5api-bff/detail");
+        let bad = r#"{"version":1,"moviebox":{"web_detail_path":"wefeed-h5api-bff/detail"}}"#;
+        assert!(parse_config(bad).is_err());
     }
 
     #[test]

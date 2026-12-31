@@ -443,6 +443,98 @@ fn moviebox_detail_path(details: &Value) -> Option<String> {
         })
 }
 
+/// Current MovieBox web API requires the browser's anti-bot headers. The
+/// suffix on these values is a Latin-1 NBSP (`0xA0`), not an ASCII space and
+/// not the two-byte UTF-8 encoding of U+00A0. Without the exact bytes the play
+/// endpoint returns only the 23-second upgrade notice (or an empty stream list).
+fn web_anti_bot_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    for (name, value) in [
+        ("x-fetch-thief", b"everyday\xa0".as_slice()),
+        ("x-fetch-thief1", b"everyday1\xa0".as_slice()),
+        ("x-fetc-url", b"h5sec\xa0".as_slice()),
+    ] {
+        if let Ok(value) = HeaderValue::from_bytes(value) {
+            headers.insert(HeaderName::from_static(name), value);
+        }
+    }
+    for (name, value) in [
+        ("x-vip-restrict", "1"),
+        ("x-no-high-risk-restrict", "1"),
+        ("x-watch-restrict", "0"),
+        ("accept", "application/json"),
+        ("x-client-info", "{\"timezone\":\"UTC\"}"),
+        ("x-request-lang", "en"),
+    ] {
+        headers.insert(
+            HeaderName::from_static(name),
+            HeaderValue::from_static(value),
+        );
+    }
+    headers
+}
+
+/// Extract `detailPath` from the web detail endpoint payload. The path lives at
+/// `data.subject.detailPath` today; also accept the shallow fallbacks.
+fn web_detail_path_from_payload(payload: &Value) -> Option<String> {
+    let data = payload.get("data").unwrap_or(payload);
+    data.get("subject")
+        .and_then(moviebox_detail_path)
+        .or_else(|| moviebox_detail_path(data))
+        .or_else(|| moviebox_detail_path(payload))
+}
+
+/// Resolve the canonical web `detailPath` (and visitor token) for a subject.
+/// The mobile details payload no longer includes `detailPath`/`detailUrl`, so
+/// the web endpoint keyed by subject ID is the source of truth.
+async fn web_detail_for(
+    a: &App,
+    subject_id: &str,
+    cfg: &MovieBoxConfig,
+) -> Option<(String, Option<String>)> {
+    let site = cfg.web_play_referer.trim_end_matches('/');
+    for domain in &cfg.web_play_domains {
+        let Ok(mut url) = reqwest::Url::parse(&format!("{domain}{}", cfg.web_detail_path)) else {
+            continue;
+        };
+        url.query_pairs_mut().append_pair("subjectId", subject_id);
+        let request = a
+            .svc
+            .client
+            .http_client()
+            .get(url)
+            .header("User-Agent", WEB_PLAY_UA)
+            .header("Referer", format!("{site}/"))
+            .headers(web_anti_bot_headers())
+            .timeout(std::time::Duration::from_secs(8));
+        let Ok(response) = request.send().await else {
+            continue;
+        };
+        if !response.status().is_success() {
+            continue;
+        }
+        let token = response
+            .headers()
+            .get("x-user")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|value| {
+                value
+                    .get("token")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .filter(|token| !token.is_empty());
+        let Ok(payload) = response.json::<Value>().await else {
+            continue;
+        };
+        if let Some(detail_path) = web_detail_path_from_payload(&payload) {
+            return Some((detail_path, token));
+        }
+    }
+    None
+}
+
 fn quality_from_resolutions(v: &Value) -> Option<String> {
     if let Some(s) = v.as_str() {
         if let Some(best) = s
@@ -606,10 +698,16 @@ async fn web_play_for(
     let Some(subject_id) = details.get("subjectId").and_then(Value::as_str) else {
         return Vec::new();
     };
-    let Some(detail_path) = moviebox_detail_path(details) else {
-        return Vec::new();
+    // The mobile details payload no longer carries detailPath/detailUrl. Ask
+    // the web detail endpoint for the canonical slug and visitor token; fall
+    // back to any path already present in the payload if the lookup fails.
+    let (detail_path, token) = match web_detail_for(a, subject_id, cfg).await {
+        Some((path, token)) => (path, token),
+        None => match moviebox_detail_path(details) {
+            Some(path) => (path, None),
+            None => return Vec::new(),
+        },
     };
-    let token = a.svc.client.ensure_session().await.ok();
     // The play API expects the full detail-page Referer (it rejects a bare
     // origin with an empty stream list). The CDN only serves the media when
     // the Referer comes from the current site origin, not an API host.
@@ -626,7 +724,8 @@ async fn web_play_for(
             .append_pair("detailPath", &detail_path)
             .append_pair("streamSignType", "1")
             .append_pair("supportCodecs[hevc]", "1")
-            .append_pair("supportCodecs[h264]", "1");
+            .append_pair("supportCodecs[h264]", "1")
+            .append_pair("seep", "all");
         if se != 0 {
             url.query_pairs_mut().append_pair("se", &se.to_string());
         }
@@ -640,9 +739,7 @@ async fn web_play_for(
             .get(url)
             .header("User-Agent", WEB_PLAY_UA)
             .header("Referer", &page_referer)
-            .header("Accept", "application/json")
-            .header("X-Client-Info", "{\"timezone\":\"UTC\"}")
-            .header("X-Request-Lang", "en")
+            .headers(web_anti_bot_headers())
             .timeout(std::time::Duration::from_secs(8));
         if let Some(token) = token.as_deref() {
             request = request.header("Authorization", format!("Bearer {token}"));
@@ -1822,6 +1919,64 @@ mod tests {
             moviebox_detail_path(&details).as_deref(),
             Some("example-show-abc")
         );
+    }
+
+    #[test]
+    fn web_detail_payload_extracts_nested_detail_path() {
+        let payload = json!({
+            "code": 0,
+            "data": {
+                "subject": {
+                    "subjectId": "8906247916759695608",
+                    "detailPath": "avatar-WLDIi21IUBa"
+                }
+            }
+        });
+        assert_eq!(
+            web_detail_path_from_payload(&payload).as_deref(),
+            Some("avatar-WLDIi21IUBa")
+        );
+        let shallow = json!({"data": {"detailPath": "from-data"}});
+        assert_eq!(
+            web_detail_path_from_payload(&shallow).as_deref(),
+            Some("from-data")
+        );
+        let url_only = json!({
+            "data": {
+                "subject": {
+                    "detailUrl": "https://movieboxwatch.com/movies/from-url-Xy"
+                }
+            }
+        });
+        assert_eq!(
+            web_detail_path_from_payload(&url_only).as_deref(),
+            Some("from-url-Xy")
+        );
+        let missing = json!({"data": {"subject": {"subjectId": "1"}}});
+        assert!(web_detail_path_from_payload(&missing).is_none());
+    }
+
+    #[test]
+    fn web_anti_bot_headers_use_latin1_nbsp_suffixes() {
+        let headers = web_anti_bot_headers();
+        assert_eq!(
+            headers.get("x-fetch-thief").unwrap().as_bytes(),
+            b"everyday\xa0"
+        );
+        assert_eq!(
+            headers.get("x-fetch-thief1").unwrap().as_bytes(),
+            b"everyday1\xa0"
+        );
+        assert_eq!(headers.get("x-fetc-url").unwrap().as_bytes(), b"h5sec\xa0");
+        assert_eq!(headers.get("x-vip-restrict").unwrap(), "1");
+        assert_eq!(headers.get("x-no-high-risk-restrict").unwrap(), "1");
+        assert_eq!(headers.get("x-watch-restrict").unwrap(), "0");
+        assert_eq!(headers.get("accept").unwrap(), "application/json");
+        assert_eq!(
+            headers.get("x-client-info").unwrap(),
+            "{\"timezone\":\"UTC\"}"
+        );
+        assert_eq!(headers.get("x-request-lang").unwrap(), "en");
     }
 
     #[test]

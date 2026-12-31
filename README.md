@@ -182,7 +182,7 @@ The rules cover the detector paths/field names, dub fallback, notice patterns an
 
 ### Series playback
 
-MovieBox's native `play-info` and `resource` APIs currently return only the 23-second upgrade clip for series episodes, and `resource-position` comes back with an empty list. The app therefore falls back to MovieBox's **web player endpoint** (`web_play_path` on the hosts in `web_play_domains`) using the visitor token and the subject's `detailPath`. If the localized subject has no streams, it retries the original-audio/dub subjects from `dubs`. Set `"web_play": false` in `config/provider.json` to disable this fallback.
+MovieBox's native `play-info` and `resource` APIs currently return only the 23-second upgrade clip (or empty links) for most titles, and `resource-position` comes back with an empty list. The app therefore falls back to MovieBox's **web player endpoint** (`web_play_path` on the hosts in `web_play_domains`). Because the mobile details payload no longer supplies `detailPath`/`detailUrl`, the app resolves the canonical slug and visitor token from the **web detail endpoint** (`web_detail_path`, keyed by `subjectId`) and sends the web player's required anti-bot headers (including the exact Latin-1 NBSP suffixes) with the full detail-page `Referer`. If the localized subject has no streams, it retries the original-audio/dub subjects from `dubs`. Set `"web_play": false` in `config/provider.json` to disable this fallback.
 
 Both the endpoint and the host list are remote-configurable, so a domain change can be fixed without rebuilding. The web player returns signed MP4 links; playback and downloads still go through the normal `/proxy`.
 
@@ -280,7 +280,7 @@ The included `Dockerfile` listens on `0.0.0.0:8787` inside the container.
 |---|---|
 | Build: `Permission denied` on Android | Build in `~`, not in `/storage/emulated/0/...` |
 | `No stream sources available` | Check `/api/config` and `/api/debug/moviebox?id=...`; if the fields changed, update `config/provider.json` and push it. If the endpoint/signing changed, update with `cargo update -p moviebox-tui && cargo build --release`, or switch provider |
-| Series says `MovieBox has no direct link for this episode` | Check `/api/debug/moviebox?id=...&season=1&episode=1`: `web_play_releases` should list MP4s. If it does not, inspect `web_play_domains`/`web_play_path` in `config/provider.json` and the raw `detailPath`. If the web endpoint changed, update the rules; if it is gone, switch provider or update the app |
+| Series says `MovieBox has no direct link for this episode` | Check `/api/debug/moviebox?id=...&season=1&episode=1`: `web_play_releases` should list MP4s. If it does not, inspect `web_play_domains`/`web_play_path`/`web_detail_path` in `config/provider.json` and the raw `detailPath`. If the web endpoint changed, update the rules; if it is gone, switch provider or update the app |
 | Some episodes play only the upgrade-notice clip | Add the new notice URL/hash to `notice_patterns` in `config/provider.json`, or try another quality/provider |
 | Video won't play in the browser (`.mkv`, `.mpd`) | Use **External player** |
 | `Address already in use` | An old copy is running. Stop it (`pkill moviebox-web` on Linux or Termux) |
