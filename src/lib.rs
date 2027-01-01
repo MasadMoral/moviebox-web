@@ -1,7 +1,7 @@
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -11,7 +11,7 @@ use moviebox_tui::providers::{
     MediaDetails, ProviderKind, Release, ReleaseProvider, ResolutionIntent, SourceMirror,
 };
 use moviebox_tui::service::MovieBoxService;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -105,6 +105,11 @@ struct ProxyQ {
     url: String,
     /// base64(json [[k,v],...])
     h: Option<String>,
+}
+#[derive(Deserialize, Serialize)]
+struct DashRelay {
+    base_url: String,
+    headers: Vec<(String, String)>,
 }
 #[derive(Deserialize)]
 struct DebugQ {
@@ -1446,23 +1451,7 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
         .ok()
 }
 
-/// Range-aware passthrough so <video> can play streams that need custom headers.
-async fn proxy(State(a): State<App>, Query(q): Query<ProxyQ>, req: HeaderMap) -> Response {
-    let mut rb = a.http.get(&q.url);
-    if let Some(h) = q.h.as_deref().and_then(base64_decode) {
-        if let Ok(pairs) = serde_json::from_slice::<Vec<(String, String)>>(&h) {
-            for (k, v) in pairs {
-                rb = rb.header(k, v);
-            }
-        }
-    }
-    if let Some(r) = req.get(header::RANGE) {
-        rb = rb.header(header::RANGE, r);
-    }
-    let up = match rb.send().await {
-        Ok(r) => r,
-        Err(e) => return (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
-    };
+fn proxy_response(up: reqwest::Response, download: bool, filename: Option<String>) -> Response {
     let mut out = Response::builder().status(up.status());
     for name in [
         header::CONTENT_TYPE,
@@ -1471,13 +1460,11 @@ async fn proxy(State(a): State<App>, Query(q): Query<ProxyQ>, req: HeaderMap) ->
         header::ACCEPT_RANGES,
     ] {
         if let Some(v) = up.headers().get(&name) {
-            out = out.header(HeaderName::from(name), HeaderValue::from(v.clone()));
+            out = out.header(name, v.clone());
         }
     }
-    if q.dl.is_some() {
-        let name: String = q
-            .name
-            .clone()
+    if download {
+        let name: String = filename
             .unwrap_or_else(|| "video.mp4".into())
             .chars()
             .map(|c| {
@@ -1495,6 +1482,128 @@ async fn proxy(State(a): State<App>, Query(q): Query<ProxyQ>, req: HeaderMap) ->
     }
     out.body(Body::from_stream(up.bytes_stream()))
         .unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())
+}
+
+fn is_dash_url(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .map(|u| u.path().to_ascii_lowercase().ends_with(".mpd"))
+        .unwrap_or_else(|_| {
+            url.split(['?', '#'])
+                .next()
+                .unwrap_or(url)
+                .ends_with(".mpd")
+        })
+}
+
+fn dash_directory(url: &str) -> Option<String> {
+    let mut parsed = reqwest::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let path = parsed.path();
+    let directory = path.rsplit_once('/')?.0;
+    parsed.set_path(&format!("{directory}/"));
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    Some(parsed.to_string())
+}
+
+fn rewrite_dash_manifest(
+    body: &[u8],
+    url: &str,
+    headers: Vec<(String, String)>,
+) -> Option<Vec<u8>> {
+    let body = std::str::from_utf8(body).ok()?;
+    let base_url = dash_directory(url)?;
+    let token = serde_json::to_vec(&DashRelay { base_url, headers }).ok()?;
+    let token = base64_encode(&token);
+    let root_start = body.find("<MPD")?;
+    let root_end = body[root_start..].find('>')? + root_start + 1;
+    let mut rewritten = String::with_capacity(body.len() + token.len() + 40);
+    rewritten.push_str(&body[..root_end]);
+    rewritten.push_str(&format!("\n<BaseURL>/dash/{token}/</BaseURL>"));
+    rewritten.push_str(&body[root_end..]);
+    Some(rewritten.into_bytes())
+}
+
+/// Range-aware passthrough; DASH manifests get a local base URL so their
+/// relative media segments are relayed with the same signed request headers.
+async fn proxy(State(a): State<App>, Query(q): Query<ProxyQ>, req: HeaderMap) -> Response {
+    let is_dash = is_dash_url(&q.url);
+    let headers =
+        q.h.as_deref()
+            .and_then(base64_decode)
+            .and_then(|h| serde_json::from_slice::<Vec<(String, String)>>(&h).ok())
+            .unwrap_or_default();
+    let mut rb = a.http.get(&q.url);
+    for (k, v) in &headers {
+        rb = rb.header(k, v);
+    }
+    if !is_dash && let Some(r) = req.get(header::RANGE) {
+        rb = rb.header(header::RANGE, r);
+    }
+    let up = match rb.send().await {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+    };
+    if is_dash && up.status().is_success() {
+        let status = up.status();
+        let bytes = match up.bytes().await {
+            Ok(bytes) => bytes,
+            Err(e) => return (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+        };
+        if let Some(manifest) = rewrite_dash_manifest(&bytes, &q.url, headers) {
+            return Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, "application/dash+xml")
+                .header(header::CONTENT_LENGTH, manifest.len())
+                .body(Body::from(manifest))
+                .unwrap_or_else(|e| {
+                    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+                });
+        }
+        return Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, "application/dash+xml")
+            .body(Body::from(bytes))
+            .unwrap_or_else(|e| {
+                (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+            });
+    }
+    proxy_response(up, q.dl.is_some(), q.name)
+}
+
+async fn dash_proxy(
+    Path((token, path)): Path<(String, String)>,
+    State(a): State<App>,
+    req: HeaderMap,
+) -> Response {
+    let Some(bytes) = base64_decode(&token) else {
+        return (StatusCode::BAD_REQUEST, "invalid DASH relay token").into_response();
+    };
+    let relay: DashRelay = match serde_json::from_slice(&bytes) {
+        Ok(relay) => relay,
+        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
+    let base = match reqwest::Url::parse(&relay.base_url) {
+        Ok(base) if matches!(base.scheme(), "http" | "https") => base,
+        _ => return (StatusCode::BAD_REQUEST, "invalid DASH relay base URL").into_response(),
+    };
+    let target = match base.join(&path) {
+        Ok(target) if target.origin() == base.origin() => target,
+        _ => return (StatusCode::BAD_REQUEST, "invalid DASH segment path").into_response(),
+    };
+    let mut rb = a.http.get(target);
+    for (k, v) in relay.headers {
+        rb = rb.header(k, v);
+    }
+    if let Some(r) = req.get(header::RANGE) {
+        rb = rb.header(header::RANGE, r);
+    }
+    match rb.send().await {
+        Ok(up) => proxy_response(up, false, None),
+        Err(e) => (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+    }
 }
 
 /// Run the server. `wait_init`: try to open the MovieBox session (max 10s) before binding.
@@ -1528,6 +1637,7 @@ pub async fn serve(addr: String, wait_init: bool) -> std::io::Result<()> {
         .route("/api/resolve", post(resolve))
         .route("/api/suggest", get(suggest))
         .route("/proxy", get(proxy))
+        .route("/dash/{token}/{*path}", get(dash_proxy))
         .with_state(App { svc, http, cfg });
     // optional MBW_PASSWORD (HTTP basic auth, any username)
     let app = app.layer(middleware::from_fn(auth));
@@ -1977,6 +2087,33 @@ mod tests {
             "{\"timezone\":\"UTC\"}"
         );
         assert_eq!(headers.get("x-request-lang").unwrap(), "en");
+    }
+
+    #[test]
+    fn dash_proxy_rewrites_manifest_base_and_preserves_signing_headers() {
+        let manifest = br#"<?xml version="1.0"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011"><Period><SegmentTemplate initialization="init-$RepresentationID$.m4s" media="chunk-$Number$.m4s"/></Period></MPD>"#;
+        let headers = vec![(
+            "X-MB-Token".to_string(),
+            "Edge-Cache-Cookie=signature".to_string(),
+        )];
+        let rewritten = rewrite_dash_manifest(
+            manifest,
+            "https://cdn.example/dash/title/index_web.mpd?expires=123",
+            headers.clone(),
+        )
+        .expect("valid DASH manifest should be rewritten");
+        let rewritten = String::from_utf8(rewritten).unwrap();
+        let marker = "<BaseURL>/dash/";
+        let token = rewritten
+            .split_once(marker)
+            .and_then(|(_, tail)| tail.split_once("/</BaseURL>").map(|(token, _)| token))
+            .expect("rewritten manifest should contain a DASH relay base URL");
+        let relay: DashRelay = serde_json::from_slice(&base64_decode(token).unwrap()).unwrap();
+        assert_eq!(relay.base_url, "https://cdn.example/dash/title/");
+        assert_eq!(relay.headers, headers);
+        assert!(rewritten.contains("<BaseURL>/dash/"));
+        assert!(rewritten.contains("initialization=\"init-$RepresentationID$.m4s\""));
+        assert!(is_dash_url("https://cdn.example/index.mpd?signature=abc"));
     }
 
     #[test]
