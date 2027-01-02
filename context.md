@@ -5,7 +5,7 @@ A Rust web server plus a single-page mobile-first web UI that acts as a browser 
 
 ## Architecture
 - Cargo crate `moviebox-web`: library (`src/lib.rs`, crate-type cdylib+rlib) and binary (`src/main.rs`, a thin wrapper).
-- Dependency: `moviebox-tui` from git fork `skumarbsft/MovieBox-Tui`, branch `fix/moviebox-stream-recovery-205` (community fix for MovieBox returning an "upgrade notice" clip instead of real streams, PR #208). Edition 2024, Rust 1.90+.
+- Dependency: `moviebox-tui` from upstream `mesamirh/MovieBox-Tui`, tag `v0.1.32` (since v1.0.14; before that a `skumarbsft` fork branch). v0.1.32 carries the withheld viewer-address fallback (PR #283) that fixes MovieBox's region-blocked 403 on search/home, plus stream recovery. Upstream made the service's provider clients private, so `src/lib.rs` keeps its own `MovieBoxClient` (`App.mb`, also registered via `with_provider`) for raw detail/play-info/resource payloads, and re-implements `fetch_collection_resolutions` locally. Edition 2024, Rust 1.90+.
 - `src/lib.rs`: axum server. `pub async fn serve(addr, wait_init)`. Also a C-ABI entry `mbw_start(port: u16, data_dir: *const c_char) -> i32` used by the Android app via dart:ffi (starts the server on 127.0.0.1:port in a background thread).
 - `static/index.html`: the whole UI (vanilla JS/CSS, inline SVG icons). Served from disk if `static/index.html` exists in the working directory, else the embedded copy (include_str!). UI-only edits need only a browser refresh.
 - Env vars: `MBW_ADDR` (default 127.0.0.1:8787), `MBW_PASSWORD` (optional HTTP basic auth, any username).

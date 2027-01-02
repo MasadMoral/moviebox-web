@@ -1,8 +1,8 @@
 {
-  "version": 5,
-  "latest_version": "1.0.12",
+  "version": 6,
+  "latest_version": "1.0.14",
   "latest_url": "https://github.com/MasadMoral/moviebox-web/releases/latest",
-  "update_message": "This update fixes MovieBox playback by resolving the current web detailPath and sending the web player's required anti-bot headers.",
+  "update_message": "This update fixes movies not loading: MovieBox started region-blocking signed requests (403), so the app now uses MovieBox-TUI v0.1.32 with the withheld viewer-address fallback.",
   "_doc": "Remote playback rules for MovieBox. Edit and push to main; the app fetches this file at startup, every 5 minutes, and after a playback failure. The same document is bundled into the binary as a fallback.",
   "moviebox": {
     "detectors_paths": ["resourceDetectors", "data.resourceDetectors"],

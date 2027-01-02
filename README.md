@@ -279,7 +279,7 @@ The included `Dockerfile` listens on `0.0.0.0:8787` inside the container.
 | Problem | Fix |
 |---|---|
 | Build: `Permission denied` on Android | Build in `~`, not in `/storage/emulated/0/...` |
-| `No stream sources available` | Check `/api/config` and `/api/debug/moviebox?id=...`; if the fields changed, update `config/provider.json` and push it. If the endpoint/signing changed, update with `cargo update -p moviebox-tui && cargo build --release`, or switch provider |
+| `No stream sources available` | Check `/api/config` and `/api/debug/moviebox?id=...`; if the fields changed, update `config/provider.json` and push it. If the endpoint/signing changed, bump the `moviebox-tui` tag in `Cargo.toml` to the latest MovieBox-TUI release and rebuild, or switch provider |
 | Series says `MovieBox has no direct link for this episode` | Check `/api/debug/moviebox?id=...&season=1&episode=1`: `web_play_releases` should list MP4s. If it does not, inspect `web_play_domains`/`web_play_path`/`web_detail_path` in `config/provider.json` and the raw `detailPath`. If the web endpoint changed, update the rules; if it is gone, switch provider or update the app |
 | Some episodes play only the upgrade-notice clip | Add the new notice URL/hash to `notice_patterns` in `config/provider.json`, or try another quality/provider |
 | Video won't play in the browser (`.mkv`, `.mpd`) | Use **External player** |
@@ -289,9 +289,11 @@ The included `Dockerfile` listens on `0.0.0.0:8787` inside the container.
 
 ```bash
 git pull
-cargo update -p moviebox-tui
 cargo build --release
 ```
+
+The MovieBox API client (`moviebox-tui`) is pinned to a MovieBox-TUI release
+tag in `Cargo.toml`. To pick up a newer one, change that tag and rebuild.
 
 ## Credits
 

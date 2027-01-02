@@ -1,6 +1,6 @@
 [package]
 name = "moviebox-web"
-version = "1.0.13"
+version = "1.0.14"
 edition = "2024"
 
 [lib]
@@ -12,7 +12,7 @@ name = "moviebox-web"
 path = "src/main.rs"
 
 [dependencies]
-moviebox-tui = { git = "https://github.com/skumarbsft/MovieBox-Tui", branch = "fix/moviebox-stream-recovery-205" }
+moviebox-tui = { git = "https://github.com/mesamirh/MovieBox-Tui", tag = "v0.1.32" }
 axum = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }

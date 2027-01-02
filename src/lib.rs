@@ -7,8 +7,9 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
+use moviebox_tui::providers::moviebox::client::MovieBoxClient;
 use moviebox_tui::providers::{
-    MediaDetails, ProviderKind, Release, ReleaseProvider, ResolutionIntent, SourceMirror,
+    MediaDetails, ProviderKind, Release, ResolutionIntent, SourceMirror,
 };
 use moviebox_tui::service::MovieBoxService;
 use serde::{Deserialize, Serialize};
@@ -60,6 +61,9 @@ async fn auth(req: Request<Body>, next: Next) -> Response {
 #[derive(Clone)]
 struct App {
     svc: Arc<MovieBoxService>,
+    /// Raw MovieBox client for the detail/play-info/resource payloads the
+    /// service layer no longer exposes (upstream made its client private).
+    mb: MovieBoxClient,
     http: reqwest::Client,
     cfg: Arc<ConfigStore>,
 }
@@ -406,7 +410,7 @@ async fn detector_releases_with_cfg(
         if sid.is_empty() || sid == id {
             continue;
         }
-        let Ok(d) = a.svc.client.get_details(sid).await else {
+        let Ok(d) = a.mb.get_details(sid).await else {
             continue;
         };
         let language = dub
@@ -503,15 +507,13 @@ async fn web_detail_for(
             continue;
         };
         url.query_pairs_mut().append_pair("subjectId", subject_id);
-        let request = a
-            .svc
-            .client
-            .http_client()
-            .get(url)
-            .header("User-Agent", WEB_PLAY_UA)
-            .header("Referer", format!("{site}/"))
-            .headers(web_anti_bot_headers())
-            .timeout(std::time::Duration::from_secs(8));
+        let request =
+            a.mb.http_client()
+                .get(url)
+                .header("User-Agent", WEB_PLAY_UA)
+                .header("Referer", format!("{site}/"))
+                .headers(web_anti_bot_headers())
+                .timeout(std::time::Duration::from_secs(8));
         let Ok(response) = request.send().await else {
             continue;
         };
@@ -737,15 +739,13 @@ async fn web_play_for(
         if ep != 0 {
             url.query_pairs_mut().append_pair("ep", &ep.to_string());
         }
-        let mut request = a
-            .svc
-            .client
-            .http_client()
-            .get(url)
-            .header("User-Agent", WEB_PLAY_UA)
-            .header("Referer", &page_referer)
-            .headers(web_anti_bot_headers())
-            .timeout(std::time::Duration::from_secs(8));
+        let mut request =
+            a.mb.http_client()
+                .get(url)
+                .header("User-Agent", WEB_PLAY_UA)
+                .header("Referer", &page_referer)
+                .headers(web_anti_bot_headers())
+                .timeout(std::time::Duration::from_secs(8));
         if let Some(token) = token.as_deref() {
             request = request.header("Authorization", format!("Bearer {token}"));
         }
@@ -776,7 +776,7 @@ async fn web_play_for(
 async fn moviebox_web_releases(a: &App, id: &str, se: usize, ep: usize) -> Vec<Release> {
     a.cfg.maybe_refresh();
     let cfg = a.cfg.current();
-    let details = match a.svc.client.get_details(id).await {
+    let details = match a.mb.get_details(id).await {
         Ok(details) => details,
         Err(_) => return Vec::new(),
     };
@@ -798,7 +798,7 @@ async fn moviebox_web_releases(a: &App, id: &str, se: usize, ep: usize) -> Vec<R
         if sid.is_empty() || sid == id {
             continue;
         }
-        let Ok(dub_details) = a.svc.client.get_details(sid).await else {
+        let Ok(dub_details) = a.mb.get_details(sid).await else {
             continue;
         };
         let language = dub
@@ -815,11 +815,11 @@ async fn moviebox_web_releases(a: &App, id: &str, se: usize, ep: usize) -> Vec<R
 }
 
 async fn moviebox_detector_releases(a: &App, id: &str, se: usize, ep: usize) -> Vec<Release> {
-    let ua = a.svc.client.user_agent().to_string();
+    let ua = a.mb.user_agent().to_string();
     a.cfg.maybe_refresh();
     let cfg = a.cfg.current();
 
-    let Ok(details) = a.svc.client.get_details(id).await else {
+    let Ok(details) = a.mb.get_details(id).await else {
         return Vec::new();
     };
     let out = detector_releases_with_cfg(a, &details, id, se, ep, &ua, &cfg.moviebox).await;
@@ -842,7 +842,7 @@ async fn moviebox_detector_releases(a: &App, id: &str, se: usize, ep: usize) -> 
 /// Fetch the real files for ONE resolution (recovering from the upgrade-notice clip).
 async fn moviebox_res(a: &App, id: &str, se: usize, ep: usize, res: u32) -> Vec<Release> {
     use moviebox_tui::providers::moviebox::adapt;
-    let c = &a.svc.client;
+    let c = &a.mb;
     let cfg = a.cfg.current();
     let ua = c.user_agent().to_string();
     let mut pages = vec![ep.saturating_sub(1) / 20 + 1];
@@ -911,6 +911,45 @@ async fn moviebox_res(a: &App, id: &str, se: usize, ep: usize, res: u32) -> Vec<
     out
 }
 
+/// Resolutions MovieBox lists for this subject. Upstream dropped this helper
+/// in the v0.1.32 refactor, so read `collectionResolutions` off the resource
+/// listing ourselves (same endpoint the old fork used).
+async fn fetch_collection_resolutions(mb: &MovieBoxClient, subject_id: &str) -> Vec<u32> {
+    let path = format!(
+        "/wefeed-mobile-bff/subject-api/resource?subjectId={}&page=1&perPage=20",
+        subject_id
+    );
+    let Ok(res) = mb.get(&path).await else {
+        return Vec::new();
+    };
+    fn push_resolution(resolutions: &mut Vec<u32>, v: Option<&Value>) {
+        if let Some(r) = v.and_then(Value::as_u64)
+            && r > 0
+            && !resolutions.contains(&(r as u32))
+        {
+            resolutions.push(r as u32);
+        }
+    }
+    let mut resolutions: Vec<u32> = Vec::new();
+    if let Some(cols) = res.get("collectionResolutions").and_then(Value::as_array) {
+        for col in cols {
+            push_resolution(&mut resolutions, col.get("resolution"));
+        }
+    }
+    if resolutions.is_empty()
+        && let Some(list) = res.get("list").and_then(Value::as_array)
+    {
+        for item in list {
+            push_resolution(&mut resolutions, item.get("resolution"));
+        }
+    }
+    resolutions.sort_by(|a, b| b.cmp(a));
+    if resolutions.is_empty() {
+        resolutions = vec![1080, 720, 480, 360];
+    }
+    resolutions
+}
+
 /// All resolutions (1080p/720p/480p/...) that are not already in `have`, fetched in parallel.
 async fn moviebox_fallback(
     a: &App,
@@ -919,12 +958,7 @@ async fn moviebox_fallback(
     ep: usize,
     have: &std::collections::HashSet<String>,
 ) -> Vec<Release> {
-    let mut resolutions = a
-        .svc
-        .client
-        .fetch_collection_resolutions(id)
-        .await
-        .unwrap_or_default();
+    let mut resolutions = fetch_collection_resolutions(&a.mb, id).await;
     if resolutions.is_empty() {
         resolutions.push(0);
     }
@@ -971,12 +1005,15 @@ async fn fetch_releases(
             }
 
             let cfg = a.cfg.current();
-            let main = s.client.episode_streams(id, se, ep).await.map(|items| {
-                items
-                    .into_iter()
-                    .filter(|r| !release_is_notice(r, &cfg.moviebox))
-                    .collect::<Vec<_>>()
-            });
+            let main = s
+                .episode_streams(ProviderKind::MovieBox, id, se, ep)
+                .await
+                .map(|items| {
+                    items
+                        .into_iter()
+                        .filter(|r| !release_is_notice(r, &cfg.moviebox))
+                        .collect::<Vec<_>>()
+                });
             // resolutions we already have as real (non-DASH) files
             let have: std::collections::HashSet<String> = main
                 .as_ref()
@@ -1027,8 +1064,12 @@ async fn fetch_releases(
                         return Ok(v);
                     }
                     // surface the real upstream errors instead of a generic message
-                    let pi = s.client.get_play_info(id, se, ep).await;
-                    let rs = s.client.get_resources(id, se, ep, 1, None, 20).await;
+                    let pi = a.mb.get_play_info(id, se, ep).await;
+                    let rs =
+                        a.mb.get(&moviebox_tui::providers::moviebox::resource_page_path(
+                            id, se, ep, 0, 1,
+                        ))
+                        .await;
                     let detail = format!(
                         "{e} | play-info: {} | resources: {}",
                         short_err(&pi),
@@ -1044,26 +1085,11 @@ async fn fetch_releases(
                 }
             }
         }
-        ProviderKind::FourKHdHub => match s.fourk_client.as_ref() {
-            Some(c) => c
-                .episode_streams(id, se, ep)
-                .await
-                .map_err(|e| e.to_string()),
-            None => Err("4KHDHub unavailable".into()),
-        },
-        ProviderKind::Dramachi => s
-            .dramachi_client
-            .episode_streams(id, se, ep)
-            .await
-            .map_err(|e| e.to_string()),
-        ProviderKind::BdixCircleFtp => s
-            .circleftp_client
-            .episode_streams(id, se, ep)
-            .await
-            .map_err(|e| e.to_string()),
-        ProviderKind::BdixDhakaFlix => s
-            .dhakaflix_client
-            .episode_streams(id, se, ep)
+        ProviderKind::FourKHdHub
+        | ProviderKind::Dramachi
+        | ProviderKind::BdixCircleFtp
+        | ProviderKind::BdixDhakaFlix => s
+            .episode_streams(p, id, se, ep)
             .await
             .map_err(|e| e.to_string()),
         ProviderKind::Addons => Err("Addons not supported here".into()),
@@ -1175,13 +1201,9 @@ async fn resolve(State(a): State<App>, Json(b): Json<ResolveIn>) -> Res {
         })));
     }
 
-    let c = a
+    let ps = a
         .svc
-        .fourk_client
-        .as_ref()
-        .ok_or_else(|| err("4KHDHub unavailable"))?;
-    let ps = c
-        .resolve_release(&rel, ResolutionIntent::Playback)
+        .resolve_fourk_release(&rel, ResolutionIntent::Playback)
         .await
         .map_err(err)?;
     let h = serde_json::to_vec(&ps.headers).map_err(err)?;
@@ -1320,36 +1342,23 @@ async fn version_info(State(a): State<App>) -> Json<Value> {
 async fn debug_moviebox(State(a): State<App>, Query(q): Query<DebugQ>) -> Res {
     let se = q.season.unwrap_or(0);
     let ep = q.episode.unwrap_or(0);
-    let details = a.svc.client.get_details(&q.id).await.map_err(err)?;
-    let play_info = a.svc.client.get_play_info(&q.id, se, ep).await;
-    let resources = a.svc.client.get_resources(&q.id, se, ep, 1, None, 20).await;
+    let details = a.mb.get_details(&q.id).await.map_err(err)?;
+    let play_info = a.mb.get_play_info(&q.id, se, ep).await;
+    let resources =
+        a.mb.get(&moviebox_tui::providers::moviebox::resource_page_path(
+            &q.id, se, ep, 0, 1,
+        ))
+        .await;
     let cfg = a.cfg.current();
-    let parsed = detector_releases_from(
-        &details,
-        se,
-        ep,
-        a.svc.client.user_agent(),
-        None,
-        &cfg.moviebox,
-    );
+    let parsed = detector_releases_from(&details, se, ep, a.mb.user_agent(), None, &cfg.moviebox);
     // For series the detector payload often has an empty resolutionList; the
     // real episode links live behind resource-position. Probe every resolution
     // so a failed episode can be diagnosed from the browser.
     let mut resource_probes = Vec::new();
     if se != 0 || ep != 0 {
-        let resolutions = a
-            .svc
-            .client
-            .fetch_collection_resolutions(&q.id)
-            .await
-            .unwrap_or_default();
+        let resolutions = fetch_collection_resolutions(&a.mb, &q.id).await;
         for resolution in resolutions {
-            let probe = match a
-                .svc
-                .client
-                .fetch_resource_page(&q.id, se, ep, resolution, 1)
-                .await
-            {
+            let probe = match a.mb.fetch_resource_page(&q.id, se, ep, resolution, 1).await {
                 Ok((items, pager)) => {
                     let mut matches = Vec::new();
                     for item in items.iter().filter(|item| {
@@ -1370,12 +1379,7 @@ async fn debug_moviebox(State(a): State<App>, Query(q): Query<DebugQ>) -> Res {
                         let recovered = if rid.is_empty() || origin.is_empty() {
                             Value::Null
                         } else {
-                            match a
-                                .svc
-                                .client
-                                .get_resource_position(&q.id, &rid, &origin)
-                                .await
-                            {
+                            match a.mb.get_resource_position(&q.id, &rid, &origin).await {
                                 Ok(payload) => payload,
                                 Err(e) => json!({"error": e.to_string()}),
                             }
@@ -1608,13 +1612,17 @@ async fn dash_proxy(
 
 /// Run the server. `wait_init`: try to open the MovieBox session (max 10s) before binding.
 pub async fn serve(addr: String, wait_init: bool) -> std::io::Result<()> {
-    let svc = Arc::new(MovieBoxService::new());
+    let mb = MovieBoxClient::new();
+    let svc = Arc::new(MovieBoxService::new().with_provider(Arc::new(mb.clone())));
     if wait_init {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), svc.client.init()).await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), mb.init()).await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), svc.init_moviebox()).await;
     } else {
-        let c = svc.client.clone();
+        let c = mb.clone();
+        let svc2 = svc.clone();
         tokio::spawn(async move {
             let _ = c.init().await;
+            let _ = svc2.init_moviebox().await;
         });
     }
     let http = reqwest::Client::builder().build().unwrap();
@@ -1638,7 +1646,7 @@ pub async fn serve(addr: String, wait_init: bool) -> std::io::Result<()> {
         .route("/api/suggest", get(suggest))
         .route("/proxy", get(proxy))
         .route("/dash/{token}/{*path}", get(dash_proxy))
-        .with_state(App { svc, http, cfg });
+        .with_state(App { svc, mb, http, cfg });
     // optional MBW_PASSWORD (HTTP basic auth, any username)
     let app = app.layer(middleware::from_fn(auth));
     if std::env::var("MBW_PASSWORD").is_ok() {
